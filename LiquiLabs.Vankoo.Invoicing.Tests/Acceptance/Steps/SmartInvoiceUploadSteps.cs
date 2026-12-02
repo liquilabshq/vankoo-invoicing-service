@@ -1,5 +1,8 @@
+using LiquiLabs.Vankoo.Invoicing.Application.Commands.ConfirmInvoiceReview;
 using LiquiLabs.Vankoo.Invoicing.Application.Commands.OcrProcessing.ProcessOcrSynchronously;
+using LiquiLabs.Vankoo.Invoicing.Application.Commands.RecordMypeKycStatus;
 using LiquiLabs.Vankoo.Invoicing.Application.Commands.UploadInvoice;
+using LiquiLabs.Vankoo.Invoicing.Domain.Exceptions;
 using LiquiLabs.Vankoo.Invoicing.Application.IntegrationEvents;
 using LiquiLabs.Vankoo.Invoicing.Application.Internal.Ocr;
 using LiquiLabs.Vankoo.Invoicing.Application.Resources;
@@ -25,6 +28,7 @@ public sealed class SmartInvoiceUploadSteps
     private OcrExtractionResult? _extraction;
     private string? _invoiceId;
     private InvoiceDetailsResponse? _details;
+    private MypeNotVerifiedException? _refusal;
 
     public SmartInvoiceUploadSteps(InvoicingTestHost host)
     {
@@ -36,6 +40,24 @@ public sealed class SmartInvoiceUploadSteps
     {
         // El gateway valida el JWT y reenvía el id del usuario en X-User-Id; ese valor es el MypeId.
         _mypeId = Guid.NewGuid().ToString();
+    }
+
+    [Given("the business owner's company KYC is {string}")]
+    public async Task GivenTheCompanyKycIs(string kycStatus)
+    {
+        // UNKNOWN: Profile todavía no avisó de ningún estado para esta MYPE.
+        if (kycStatus == "UNKNOWN") return;
+
+        var status = kycStatus switch
+        {
+            "PENDING" => MypeKycStatus.Pending,
+            "IN_REVIEW" => MypeKycStatus.InReview,
+            "VERIFIED" => MypeKycStatus.Verified,
+            "REJECTED" => MypeKycStatus.Rejected,
+            _ => throw new ArgumentOutOfRangeException(nameof(kycStatus), kycStatus, "Unknown KYC status")
+        };
+        await _host.SendAsync(new RecordMypeKycStatusCommand(
+            _mypeId, Guid.NewGuid().ToString(), status, DateTime.UtcNow));
     }
 
     [Given("the business owner has a readable PDF invoice")]
@@ -88,6 +110,12 @@ public sealed class SmartInvoiceUploadSteps
         });
     }
 
+    [When("the business owner tries to upload the invoice")]
+    public async Task WhenTheBusinessOwnerTriesToUploadTheInvoice()
+    {
+        _refusal = await Assert.ThrowsAsync<MypeNotVerifiedException>(WhenTheBusinessOwnerUploadsTheInvoice);
+    }
+
     [When("the system finishes the extraction and initial validation")]
     public async Task WhenTheSystemFinishesTheExtraction()
     {
@@ -111,6 +139,20 @@ public sealed class SmartInvoiceUploadSteps
         Assert.Contains(_details.ValidationIssues, issue => issue.Code == issueCode);
     }
 
+    [Then("the upload is refused with {string}")]
+    public void ThenTheUploadIsRefusedWith(string errorCode)
+    {
+        Assert.NotNull(_refusal);
+        Assert.Equal(errorCode, _refusal.ErrorCode);
+    }
+
+    [Then("no invoice is stored")]
+    public void ThenNoInvoiceIsStored()
+    {
+        Assert.Empty(_host.Invoices.Invoices);
+        Assert.Empty(_host.OcrTasks.EnqueuedInvoiceIds);
+    }
+
     [Then("the invoice is not sent to the auction")]
     public void ThenTheInvoiceIsNotSentToTheAuction()
     {
@@ -118,6 +160,36 @@ public sealed class SmartInvoiceUploadSteps
         Assert.False(_details.EligibleForFunding);
         Assert.Equal(nameof(IntegrationEventPublicationStatus.NOT_APPLICABLE), _details.IntegrationEventStatus);
         Assert.Empty(_host.EventBus.Published.OfType<InvoiceEligibleForFundingIntegrationEvent>());
+    }
+
+    // --- US05: corrección manual de los datos extraídos ---------------------------------
+
+    [When("the business owner confirms the invoice data with a total of {decimal}")]
+    public async Task WhenTheBusinessOwnerConfirmsTheInvoiceData(decimal total)
+    {
+        Assert.NotNull(_invoiceId);
+        var today = DateOnly.FromDateTime(DateTime.UtcNow.Date);
+
+        // La MYPE revisa su PDF y confirma, o corrige, lo que el OCR leyó con dudas.
+        _details = await _host.SendAsync(new ConfirmInvoiceReviewCommand(
+            _invoiceId, _mypeId, "E001", "4",
+            today.AddDays(-5), today.AddDays(60),
+            IssuerRuc, PayerRuc,
+            Subtotal: 1398.30m, Tax: 251.70m, Total: total));
+    }
+
+    [Then("the invoice keeps the confirmed total of {decimal}")]
+    public void ThenTheInvoiceKeepsTheConfirmedTotal(decimal total)
+    {
+        Assert.NotNull(_details);
+        Assert.Equal(total, _details.Total);
+    }
+
+    [Then("the invoice is ready to be sent to the auction")]
+    public void ThenTheInvoiceIsReadyToBeSentToTheAuction()
+    {
+        Assert.NotNull(_details);
+        Assert.True(_details.EligibleForFunding);
     }
 
     private OcrExtractionResult BuildExtraction(
